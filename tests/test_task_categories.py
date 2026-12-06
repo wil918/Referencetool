@@ -82,3 +82,31 @@ def test_deleting_a_task_removes_its_links(client):
     client.delete(f"/api/tasks/{task['id']}")
     uni = next(c for c in client.get("/api/categories").get_json() if c["name"] == "University")
     assert uni["task_count"] == 0
+
+
+def test_tasks_from_before_categories_are_tagged_once(client):
+    import db
+
+    project = client.post("/api/projects", json={"title": "Toile"}).get_json()["id"]
+    # categories=[] stands in for a task made before categories existed.
+    old_project = make_task(client, project_id=project, categories=[])
+    old_chore = make_task(client, is_domestic=True, categories=[])
+    plain = make_task(client, categories=[])
+    chosen = make_task(client, project_id=project, categories=["University"])
+    with db.get_conn() as conn:
+        conn.execute("UPDATE categories SET backfilled_at = NULL")
+
+    db.init_db()
+
+    def cats(task):
+        return names(client.get(f"/api/tasks/{task['id']}").get_json())
+
+    assert cats(old_project) == ["Fashion projects"]
+    assert cats(old_chore) == ["Life admin"]
+    assert cats(plain) == []
+    assert cats(chosen) == ["University"]
+
+    # Once only: a task the person later clears stays cleared on restart.
+    client.put(f"/api/tasks/{old_project['id']}", json={"categories": []})
+    db.init_db()
+    assert cats(old_project) == []

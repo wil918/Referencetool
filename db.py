@@ -1136,6 +1136,7 @@ def init_db():
             "ALTER TABLE tasks ADD COLUMN brief_id TEXT",
             "ALTER TABLE tasks ADD COLUMN source_key TEXT",
             "ALTER TABLE tasks ADD COLUMN sequence_position INTEGER",
+            "ALTER TABLE categories ADD COLUMN backfilled_at TEXT",
         ):
             try:
                 conn.execute(ddl)
@@ -1143,6 +1144,48 @@ def init_db():
                 pass  # column already exists
         _migrate_text_widget_to_notepad(conn)
         _backfill_brief_provenance(conn)
+        _backfill_task_categories(conn)
+
+
+# One-off per category: tasks that existed before categories did were never
+# auto-tagged, so they all read as uncategorised. Each auto category tags the
+# untagged tasks its rule matches exactly once, then stamps backfilled_at.
+# The stamp is what makes this safe on every boot: a task the person later
+# leaves (or makes) uncategorised on purpose is never re-tagged behind their
+# back. Only tasks with no categories at all are touched, so a choice the
+# person already made always wins. Rules only, never the model.
+_BACKFILL_MATCH = {
+    "project": "t.project_id IS NOT NULL",
+    "domestic": "t.is_domestic = 1",
+}
+
+
+def _backfill_task_categories(conn):
+    pending = conn.execute(
+        "SELECT id, auto_key FROM categories WHERE auto_key IS NOT NULL AND backfilled_at IS NULL"
+    ).fetchall()
+    if not pending:
+        return
+    # Decided against the state before this run, so a task matching two rules
+    # (a domestic task in a project) gets both rather than only the first.
+    untagged = {
+        r[0]
+        for r in conn.execute(
+            "SELECT t.id FROM tasks t WHERE NOT EXISTS "
+            "(SELECT 1 FROM task_categories tc WHERE tc.task_id = t.id)"
+        )
+    }
+    stamp = datetime.now().isoformat(timespec="seconds")
+    for cat_id, key in pending:
+        match = _BACKFILL_MATCH.get(key)
+        if match:
+            for (task_id,) in conn.execute(f"SELECT t.id FROM tasks t WHERE {match}").fetchall():
+                if task_id in untagged:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO task_categories (task_id, category_id) VALUES (?, ?)",
+                        (task_id, cat_id),
+                    )
+        conn.execute("UPDATE categories SET backfilled_at = ? WHERE id = ?", (stamp, cat_id))
 
 
 # One-off: the `text` widget type was removed in favour of `notepad`, which
@@ -3206,7 +3249,7 @@ def list_categories():
     """Every category in display order, with how many tasks carry it."""
     with get_conn() as conn:
         rows = conn.execute(
-            """SELECT c.*, COUNT(tc.task_id) AS task_count FROM categories c
+            """SELECT c.id, c.name, c.colour, c.position, c.auto_key, COUNT(tc.task_id) AS task_count FROM categories c
                LEFT JOIN task_categories tc ON tc.category_id = c.id
                GROUP BY c.id ORDER BY c.position, c.name"""
         ).fetchall()
@@ -3215,7 +3258,7 @@ def list_categories():
 
 def get_category(category_id):
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM categories WHERE id = ?", (category_id,)).fetchone()
+        row = conn.execute("SELECT id, name, colour, position, auto_key FROM categories WHERE id = ?", (category_id,)).fetchone()
         return dict(row) if row else None
 
 
