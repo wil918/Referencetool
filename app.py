@@ -14,6 +14,7 @@ import json
 import mimetypes
 import os
 import tempfile
+import sys
 import threading
 import uuid
 import webbrowser
@@ -4054,10 +4055,17 @@ def api_get_capture(capture_id):
     return jsonify(capture.summary(row))
 
 
-def bootstrap():
+def bootstrap(light=False):
     """Shared startup for every entry point: init the db, resume any
     in-flight capture queue, and start the capture worker. Called by both
-    `python app.py` and desktop.py so the two never drift apart."""
+    `python app.py` and desktop.py so the two never drift apart.
+
+    `light` is the start the personal dashboard uses when it launches this app in
+    the background: everything the dashboard reads (archive, projects, canvases,
+    thumbnails, tasks) is served straight away, but resuming the capture queue --
+    which tags with Claude and embeds with CLIP -- waits until someone actually
+    opens one of this app's pages (see _wake_on_first_page). New captures still
+    start the worker themselves (capture.enqueue), so nothing is lost meanwhile."""
     if config.LAN_EXPOSED and not ARCHIVE_API_TOKEN:
         raise SystemExit(
             f"ARCHIVE_HOST is set to {config.ARCHIVE_HOST!r}, which exposes the "
@@ -4076,6 +4084,14 @@ def bootstrap():
             print(f"portfolio pages staged: {migrated}")
     except Exception as exc:
         print(f"portfolio migration failed (will retry next start): {exc}")
+    global _deferred_wake
+    if light:
+        _deferred_wake = True
+        return
+    _resume_captures()
+
+
+def _resume_captures():
     # Pick up anything a previous run left mid-flight before serving.
     resumed, lost = capture.resume_pending()
     if resumed or lost:
@@ -4083,8 +4099,34 @@ def bootstrap():
     capture.ensure_worker()
 
 
+# Set by a light start; cleared the first time one of this app's own pages is
+# requested. API and media reads (the dashboard's) never clear it.
+_deferred_wake = False
+_wake_lock = threading.Lock()
+
+
+@app.before_request
+def _wake_on_first_page():
+    global _deferred_wake
+    if not _deferred_wake:
+        return
+    path = request.path
+    if not (path in ("/", "/day") or path.endswith(".html")):
+        return
+    with _wake_lock:
+        if not _deferred_wake:
+            return
+        _deferred_wake = False
+    print("opened: resuming the capture queue")
+    _resume_captures()
+
+
 if __name__ == "__main__":
-    bootstrap()
+    # --light (or FASHION_LIGHT=1): started in the background by the personal
+    # dashboard. Serve everything, but open no browser and defer the capture
+    # queue until a page of this app is opened -- see bootstrap().
+    light = "--light" in sys.argv[1:] or os.environ.get("FASHION_LIGHT") == "1"
+    bootstrap(light=light)
     local_url = f"http://127.0.0.1:{PORT}"
     print(f"Fashion reference library running at {local_url}")
     if config.LAN_EXPOSED:
@@ -4096,5 +4138,6 @@ if __name__ == "__main__":
         )
     # Only pop a browser when serving ourselves locally; nobody is sitting at
     # the machine when it is bound wide for a phone.
-    threading.Timer(1.0, lambda: webbrowser.open(local_url)).start()
+    if not light:
+        threading.Timer(1.0, lambda: webbrowser.open(local_url)).start()
     app.run(host=config.ARCHIVE_HOST, port=PORT, debug=False)

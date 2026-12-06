@@ -12,10 +12,12 @@ import statistics
 import numpy as np
 from PIL import Image
 
-import chromadb
-from sentence_transformers import SentenceTransformer
-
 from config import CHROMA_DIR
+
+# chromadb and sentence_transformers (which pulls in torch) are imported where they are
+# first used, not here: importing them costs seconds and hundreds of MB, and a light start
+# (app.py --light, used when the dashboard launches this app) must serve the archive
+# without ever touching either.
 
 _model = None
 
@@ -23,6 +25,8 @@ _model = None
 def get_model():
     global _model
     if _model is None:
+        from sentence_transformers import SentenceTransformer
+
         # clip-ViT-B-32: general-purpose multimodal embedding model.
         # Downloads once (~600MB) on first use, then runs fully offline.
         _model = SentenceTransformer("clip-ViT-B-32")
@@ -81,6 +85,8 @@ _task_collection = None
 def _get_client():
     global _client
     if _client is None:
+        import chromadb
+
         _client = chromadb.PersistentClient(path=str(CHROMA_DIR))
     return _client
 

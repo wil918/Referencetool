@@ -114,6 +114,11 @@ This opens `http://127.0.0.1:5050` in your browser automatically. The homepage
 is the **Schedule** (below); the reference library lives under the Add / Archive
 / Projects / Settings tabs of `index.html`.
 
+`python app.py --light` (or `FASHION_LIGHT=1`) is the background start the personal
+dashboard uses: it opens no browser, serves the archive, projects, canvases and tasks
+straight away, and leaves the CLIP model, Chroma and the capture queue unloaded until
+you open one of this app's pages.
+
 **Add tab:**
 - Drag and drop files *or whole folders* onto the drop zone (folders are
   read recursively), or use the "Choose files" / "Choose folder" buttons.
