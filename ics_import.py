@@ -385,7 +385,7 @@ def _resolve_import_location(site):
     return location_id
 
 
-def sync_feed(source, ics_text, window_start=None, window_days=None):
+def sync_feed(source, ics_text, window_start=None, window_days=None, use_model=True):
     """Upsert every event from this feed into commitments, scoped to
     `source` (the feed URL, or the label/filename an upload was given).
 
@@ -411,6 +411,9 @@ def sync_feed(source, ics_text, window_start=None, window_days=None):
     required (no API key, no network, or a failed call and the import still
     completes with whatever the parser got), and never overwriting a field the
     parser was confident about. See commitment_classify.classify_gaps.
+    use_model=False skips that step entirely, so the import makes no outside
+    call at all -- the personal dashboard imports this way. Gaps the parser
+    left stay empty for the person to fill in.
     """
     cohort_group = db.get_schedule_settings().get("cohort_group")
     parsed = parse_events(ics_text, window_start, window_days, cohort_group)
@@ -420,7 +423,8 @@ def sync_feed(source, ics_text, window_start=None, window_days=None):
     # parse -- any failure at all leaves `events` exactly as the parser left
     # them, and the import proceeds.
     try:
-        commitment_classify.classify_gaps(events)
+        if use_model:
+            commitment_classify.classify_gaps(events)
     except Exception as e:  # noqa: BLE001 -- deliberately never fatal
         print(f"  commitment classification skipped ({type(e).__name__}: {e})")
 

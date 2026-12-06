@@ -3317,8 +3317,11 @@ def api_import_commitments():
         except ics_import.FeedFetchError as e:
             return jsonify({"error": str(e)}), 502
 
+    # ?no_model=1 (the personal dashboard) skips the model fallback for unclear
+    # entries, so the import makes no outside call. See ics_import.sync_feed.
+    use_model = request.args.get("no_model") not in ("1", "true")
     try:
-        summary = ics_import.sync_feed(source, ics_text)
+        summary = ics_import.sync_feed(source, ics_text, use_model=use_model)
     except ics_import.InvalidICSError as e:
         return jsonify({"error": str(e)}), 400
     return jsonify(summary)

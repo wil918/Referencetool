@@ -647,3 +647,26 @@ def test_the_group_setting_round_trips_through_the_route(client):
     assert resp.status_code == 200
     assert resp.get_json()["cohort_group"] == "gp3"
     assert client.put("/api/schedule-settings", json={"cohort_group": ""}).get_json()["cohort_group"] is None
+
+
+def test_import_with_no_model_never_calls_the_classifier(client, monkeypatch):
+    import commitment_classify
+    calls = []
+    monkeypatch.setattr(commitment_classify, "classify_gaps", lambda events: calls.append(events))
+    soon = date.today() + timedelta(days=14)
+    ics = ics_calendar(single_event(
+        "lecture-2@studio.example",
+        start=f"{soon:%Y%m%d}T090000", end=f"{soon:%Y%m%d}T110000",
+    ))
+    resp = client.post(
+        "/api/commitments/import?no_model=1",
+        data={"file": (io.BytesIO(ics.encode("utf-8")), "studio.ics")},
+        content_type="multipart/form-data",
+    )
+    assert resp.status_code == 200 and resp.get_json()["created"] == 1
+    assert calls == []
+    # Without the flag the classifier is still offered the events.
+    client.post("/api/commitments/import",
+                data={"file": (io.BytesIO(ics.encode("utf-8")), "studio.ics")},
+                content_type="multipart/form-data")
+    assert len(calls) == 1
