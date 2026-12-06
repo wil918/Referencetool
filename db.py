@@ -968,10 +968,52 @@ DEFAULT_MORNING_ROUTINE_MINUTES = 30
 MONTH_VIEWS = ("plan", "axonometric")
 DEFAULT_MONTH_VIEW = "plan"
 
+# Task categories: user-named, coloured tags a task can carry any number of
+# (University, Fashion projects, Life admin...). They exist so one task list
+# can be shared with the personal dashboard and filtered by area of life,
+# without overloading project_id -- a task's project is where its work lives,
+# its categories are how the person groups their week. Many-to-many on
+# purpose: "email the tutor about the toile" is both University and Email
+# follow-ups.
+#
+# auto_key marks the few categories the app assigns by itself when a task is
+# created with no categories given: 'project' (the task has a project),
+# 'domestic' (is_domestic) and 'email' (made from an email by the dashboard).
+# Keyed rather than matched by name so renaming "Fashion projects" keeps the
+# behaviour. Deleting a category only removes its links; tasks stay.
+CATEGORIES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS categories (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    colour TEXT,
+    position INTEGER NOT NULL DEFAULT 0,
+    auto_key TEXT UNIQUE
+)
+"""
+
+TASK_CATEGORIES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS task_categories (
+    task_id TEXT NOT NULL,
+    category_id TEXT NOT NULL,
+    PRIMARY KEY (task_id, category_id)
+)
+"""
+
+# Seeded once, into an empty table, so a fresh install has the five the
+# person chose; after that the list is theirs to edit.
+DEFAULT_CATEGORIES = (
+    ("University", "#3f5f8a", None),
+    ("Fashion projects", "#8a3f6b", "project"),
+    ("Life admin", "#5f7a3f", "domestic"),
+    ("Email follow-ups", "#a0682c", "email"),
+    ("Money", "#2f7a6b", None),
+)
+
 SCHEDULE_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id)",
     "CREATE INDEX IF NOT EXISTS idx_tasks_deliverable ON tasks(deliverable_id)",
     "CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)",
+    "CREATE INDEX IF NOT EXISTS idx_task_categories_category ON task_categories(category_id)",
     "CREATE INDEX IF NOT EXISTS idx_scheduled_blocks_task ON scheduled_blocks(task_id)",
     "CREATE INDEX IF NOT EXISTS idx_scheduled_blocks_start ON scheduled_blocks(start)",
     "CREATE INDEX IF NOT EXISTS idx_commitments_start ON commitments(start)",
@@ -1056,6 +1098,14 @@ def init_db():
         conn.execute(DAILY_CAPACITY_SCHEMA)
         conn.execute(CLIENT_OPERATIONS_SCHEMA)
         conn.execute(SCHEDULE_SETTINGS_SCHEMA)
+        conn.execute(CATEGORIES_SCHEMA)
+        conn.execute(TASK_CATEGORIES_SCHEMA)
+        if conn.execute("SELECT COUNT(*) FROM categories").fetchone()[0] == 0:
+            for i, (name, colour, auto_key) in enumerate(DEFAULT_CATEGORIES):
+                conn.execute(
+                    "INSERT INTO categories (id, name, colour, position, auto_key) VALUES (?, ?, ?, ?, ?)",
+                    (str(uuid.uuid4()), name, colour, i, auto_key),
+                )
         # Runs before SCHEDULE_INDEXES below: it rebuilds scheduled_blocks
         # wholesale on an old database, which drops any index that already
         # existed on it. Running the index-creation loop after this one means
@@ -3018,7 +3068,7 @@ def get_tasks_by_ids(ids):
         return [_task_to_dict(r) for r in rows]
 
 
-def list_tasks(project_id=None, deliverable_id=None, status=None):
+def list_tasks(project_id=None, deliverable_id=None, status=None, category_id=None):
     """Tasks, optionally narrowed by project, deliverable and/or status -- any
     combination may be given at once (AND). `None` means "don't filter on
     this"; there's no separate way to ask for exactly the unassigned
@@ -3034,6 +3084,9 @@ def list_tasks(project_id=None, deliverable_id=None, status=None):
     if status is not None:
         clauses.append("status = ?")
         params.append(status)
+    if category_id is not None:
+        clauses.append("id IN (SELECT task_id FROM task_categories WHERE category_id = ?)")
+        params.append(category_id)
     query = "SELECT * FROM tasks"
     if clauses:
         query += " WHERE " + " AND ".join(clauses)
@@ -3095,6 +3148,7 @@ def _delete_task_rows(conn, task_id):
     )
     conn.execute("DELETE FROM task_actuals WHERE task_id = ?", (task_id,))
     conn.execute("DELETE FROM task_resources WHERE task_id = ?", (task_id,))
+    conn.execute("DELETE FROM task_categories WHERE task_id = ?", (task_id,))
     conn.execute("DELETE FROM scheduled_blocks WHERE task_id = ?", (task_id,))
     conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
 
@@ -3141,7 +3195,112 @@ def _task_to_dict(row):
     # its links without a request per card. Writes still go through the
     # /api/tasks/<id>/resources routes -- this is read-only sugar.
     d["resource_ids"] = list_task_resources(d["id"])
+    d["categories"] = list_task_categories(d["id"])
     return d
+
+
+# --- Task categories --------------------------------------------------------
+
+
+def list_categories():
+    """Every category in display order, with how many tasks carry it."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT c.*, COUNT(tc.task_id) AS task_count FROM categories c
+               LEFT JOIN task_categories tc ON tc.category_id = c.id
+               GROUP BY c.id ORDER BY c.position, c.name"""
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_category(category_id):
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM categories WHERE id = ?", (category_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def create_category(category_id, name, colour=None):
+    with get_conn() as conn:
+        position = conn.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM categories").fetchone()[0]
+        conn.execute(
+            "INSERT INTO categories (id, name, colour, position) VALUES (?, ?, ?, ?)",
+            (category_id, name, colour, position),
+        )
+
+
+CATEGORY_PATCH_COLUMNS = ("name", "colour", "position")
+
+
+def update_category(category_id, **fields):
+    sets = [f"{c} = ?" for c in CATEGORY_PATCH_COLUMNS if c in fields]
+    if not sets:
+        return
+    params = [fields[c] for c in CATEGORY_PATCH_COLUMNS if c in fields]
+    with get_conn() as conn:
+        conn.execute(f"UPDATE categories SET {', '.join(sets)} WHERE id = ?", [*params, category_id])
+
+
+def delete_category(category_id):
+    """Remove a category and its links. The tasks themselves are untouched."""
+    with get_conn() as conn:
+        conn.execute("DELETE FROM task_categories WHERE category_id = ?", (category_id,))
+        conn.execute("DELETE FROM categories WHERE id = ?", (category_id,))
+
+
+def list_task_categories(task_id):
+    """A task's categories as [{id, name, colour}], in category display order."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT c.id, c.name, c.colour FROM task_categories tc
+               JOIN categories c ON c.id = tc.category_id
+               WHERE tc.task_id = ? ORDER BY c.position, c.name""",
+            (task_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def resolve_category_ids(refs):
+    """Turn a list of category ids and/or names into ids. Raises ValueError
+    naming any that don't exist, so a typo is a 400 rather than a silent drop."""
+    ids, missing = [], []
+    with get_conn() as conn:
+        for ref in refs or []:
+            row = conn.execute(
+                "SELECT id FROM categories WHERE id = ? OR name = ? COLLATE NOCASE", (ref, ref)
+            ).fetchone()
+            if row:
+                if row["id"] not in ids:
+                    ids.append(row["id"])
+            else:
+                missing.append(str(ref))
+    if missing:
+        raise ValueError("unknown categor" + ("y: " if len(missing) == 1 else "ies: ") + ", ".join(missing))
+    return ids
+
+
+def set_task_categories(task_id, category_ids):
+    """Replace a task's categories with exactly these (already-resolved) ids."""
+    with get_conn() as conn:
+        conn.execute("DELETE FROM task_categories WHERE task_id = ?", (task_id,))
+        for cid in category_ids:
+            conn.execute(
+                "INSERT OR IGNORE INTO task_categories (task_id, category_id) VALUES (?, ?)",
+                (task_id, cid),
+            )
+
+
+def auto_category_ids(project_id=None, is_domestic=False, from_email=False):
+    """The categories a new task gets when it was created without any:
+    see CATEGORIES_SCHEMA's auto_key."""
+    keys = [k for k, on in (("project", project_id), ("domestic", is_domestic), ("email", from_email)) if on]
+    if not keys:
+        return []
+    placeholders = ",".join("?" for _ in keys)
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT id FROM categories WHERE auto_key IN ({placeholders}) ORDER BY position", keys
+        ).fetchall()
+        return [r["id"] for r in rows]
 
 
 # --- Schedule: task dependencies -------------------------------------------

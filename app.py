@@ -2084,8 +2084,15 @@ def api_list_tasks():
     status = request.args.get("status")
     if status is not None and status not in db.TASK_STATUSES:
         return jsonify({"error": f"status must be one of {', '.join(db.TASK_STATUSES)}"}), 400
+    category_id = None
+    if request.args.get("category"):
+        try:
+            category_id = db.resolve_category_ids([request.args["category"]])[0]
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
     return jsonify(
-        db.list_tasks(project_id=project_id, deliverable_id=deliverable_id, status=status)
+        db.list_tasks(project_id=project_id, deliverable_id=deliverable_id, status=status,
+                      category_id=category_id)
     )
 
 
@@ -2105,6 +2112,19 @@ def api_create_task():
         return jsonify({
             "error": f"support_level must be one of {', '.join(db.TASK_SUPPORT_LEVELS)}"
         }), 400
+
+    # categories: ids or names. Absent means "pick the automatic ones" (see
+    # db.CATEGORIES_SCHEMA); an explicit [] means "none".
+    if "categories" in body:
+        try:
+            category_ids = db.resolve_category_ids(body.get("categories") or [])
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+    else:
+        category_ids = db.auto_category_ids(
+            project_id=body.get("project_id"), is_domestic=bool(body.get("is_domestic")),
+            from_email=body.get("source") == "email",
+        )
 
     task_id = str(uuid.uuid4())
     db.create_task(
@@ -2129,6 +2149,8 @@ def api_create_task():
         importance_source=body.get("importance_source"),
         difficulty_source=body.get("difficulty_source"),
     )
+    if category_ids:
+        db.set_task_categories(task_id, category_ids)
     return jsonify(db.get_task(task_id))
 
 
@@ -2155,7 +2177,16 @@ def api_update_task(task_id):
             "error": f"support_level must be one of {', '.join(db.TASK_SUPPORT_LEVELS)}"
         }), 400
 
+    category_ids = None
+    if "categories" in body:
+        try:
+            category_ids = db.resolve_category_ids(body.get("categories") or [])
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+
     db.update_task(task_id, **fields)
+    if category_ids is not None:
+        db.set_task_categories(task_id, category_ids)
     return jsonify(db.get_task(task_id))
 
 
@@ -2165,6 +2196,55 @@ def api_delete_task(task_id):
         abort(404)
     db.delete_task(task_id)
     return jsonify({"ok": True, "id": task_id})
+
+
+# --- Schedule: task categories ----------------------------------------------
+#
+# See db.CATEGORIES_SCHEMA. A task's categories are set through the task's own
+# POST/PUT ("categories": [ids or names]); these routes manage the list itself.
+
+
+@app.get("/api/categories")
+def api_list_categories():
+    return jsonify(db.list_categories())
+
+
+@app.post("/api/categories")
+def api_create_category():
+    body = request.get_json(force=True, silent=True) or {}
+    name = (body.get("name") or "").strip()
+    if not name:
+        return jsonify({"error": "a name is required"}), 400
+    if any(c["name"].lower() == name.lower() for c in db.list_categories()):
+        return jsonify({"error": f"there is already a category called {name}"}), 400
+    category_id = str(uuid.uuid4())
+    db.create_category(category_id, name, colour=body.get("colour"))
+    return jsonify(db.get_category(category_id))
+
+
+@app.put("/api/categories/<category_id>")
+def api_update_category(category_id):
+    if not db.get_category(category_id):
+        abort(404)
+    body = request.get_json(force=True, silent=True) or {}
+    fields = {k: v for k, v in body.items() if k in db.CATEGORY_PATCH_COLUMNS}
+    if "name" in fields:
+        fields["name"] = (fields["name"] or "").strip()
+        if not fields["name"]:
+            return jsonify({"error": "a name is required"}), 400
+        if any(c["name"].lower() == fields["name"].lower() and c["id"] != category_id
+               for c in db.list_categories()):
+            return jsonify({"error": f"there is already a category called {fields['name']}"}), 400
+    db.update_category(category_id, **fields)
+    return jsonify(db.get_category(category_id))
+
+
+@app.delete("/api/categories/<category_id>")
+def api_delete_category(category_id):
+    if not db.get_category(category_id):
+        abort(404)
+    db.delete_category(category_id)
+    return jsonify({"ok": True, "id": category_id})
 
 
 @app.post("/api/tasks/<task_id>/dependencies")
